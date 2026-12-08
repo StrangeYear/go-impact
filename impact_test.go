@@ -6065,3 +6065,64 @@ func (s *Svc) Send(b []byte) (int, error) { return s.W.Write(b) }
 		assertEqualSlice(t, nil, got)
 	})
 }
+// sync.OnceValue 等包装器只在首次调用时执行被包装函数：修改被包装函数不应被当作包初始化副作用，
+// 进而把仅通过类型别名导入该包的下游全部选中；真正调用到被包装函数的包仍须命中。
+func TestSyncOnceWrappedVarIsNotInitSideEffect(t *testing.T) {
+	repo := initTestGitRepo(t, map[string]string{
+		"go.mod": "module example.com/app\n\ngo 1.27\n",
+		"price/price.go": `package price
+
+import "sync"
+
+type Price struct{ Credits int }
+
+func Definitions() []Price { return []Price{{Credits: 20}} }
+
+var defaultCatalog = sync.OnceValue(Definitions)
+
+var onceValues = sync.OnceValues(func() (int, error) { return len(Definitions()), nil })
+
+var onceFunc = sync.OnceFunc(func() { _ = Definitions() })
+
+func Lookup() Price {
+	onceFunc()
+	_, _ = onceValues()
+	return defaultCatalog()[0]
+}
+`,
+		"alias/alias.go":          "package alias\n\nimport \"example.com/app/price\"\n\ntype Price = price.Price\n",
+		"usealias/use_test.go":    "package usealias\n\nimport (\n\t\"testing\"\n\t\"example.com/app/alias\"\n)\n\nfunc TestAlias(t *testing.T) { var _ alias.Price }\n",
+		"uselookup/use_test.go":   "package uselookup\n\nimport (\n\t\"testing\"\n\t\"example.com/app/price\"\n)\n\nfunc TestLookup(t *testing.T) { _ = price.Lookup() }\n",
+		"useplainvar/var.go":      "package useplainvar\n\nimport \"example.com/app/price\"\n\nvar Snapshot = price.Definitions()\n",
+		"useplainvar/var_test.go": "package useplainvar\n\nimport \"testing\"\n\nfunc TestSnapshot(t *testing.T) { _ = Snapshot }\n",
+		"usesnapshot/use_test.go": "package usesnapshot\n\nimport (\n\t\"testing\"\n\t\"example.com/app/useplainvar\"\n)\n\nfunc TestUse(t *testing.T) { _ = useplainvar.Snapshot }\n",
+	})
+
+	writeRepoFile(t, repo, "price/price.go", `package price
+
+import "sync"
+
+type Price struct{ Credits int }
+
+func Definitions() []Price { return []Price{{Credits: 21}} }
+
+var defaultCatalog = sync.OnceValue(Definitions)
+
+var onceValues = sync.OnceValues(func() (int, error) { return len(Definitions()), nil })
+
+var onceFunc = sync.OnceFunc(func() { _ = Definitions() })
+
+func Lookup() Price {
+	onceFunc()
+	_, _ = onceValues()
+	return defaultCatalog()[0]
+}
+`)
+	got, err := runImpact(repo, "HEAD", modeTest, false, false)
+	if err != nil {
+		t.Fatalf("runImpact failed: %v", err)
+	}
+	// ./usealias 只引用类型别名，不应命中；./useplainvar 在包初始化阶段直接调用 Definitions()，其初始化副作用必须继续向导入方 ./usesnapshot 传播。
+	assertEqualSlice(t, []string{"./uselookup", "./useplainvar", "./usesnapshot"}, got)
+}
+

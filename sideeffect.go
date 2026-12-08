@@ -555,6 +555,10 @@ var knownPureImportFuncs = map[string]map[string]struct{}{
 	"maps": {
 		"Clone": {},
 	},
+	// sync.OnceFunc/OnceValue/OnceValues 只包装函数，首次调用返回的闭包时才执行，包初始化阶段没有副作用。
+	"sync": {
+		"OnceFunc": {}, "OnceValue": {}, "OnceValues": {},
+	},
 }
 
 func isKnownPureImportFunc(pkgPath, name string) bool {
