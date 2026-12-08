@@ -26,8 +26,8 @@ type lintReport struct {
 
 // runLintReport 过滤下游补查的 golangci JSON 结果：编译错误全部保留，exhaustive 只保留缺少本次新增枚举常量的问题，
 // 其余历史问题交给 lint-full。返回进程退出码：有保留问题或无法完成过滤时为 1。
-func runLintReport(root, base, path string) int {
-	issues, err := filterLintReport(root, base, path)
+func runLintReport(root, base, path string, cache *resultCache) int {
+	issues, err := filterLintReport(root, base, path, cache)
 	if err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "impact: %v\n", err)
 		return 1
@@ -47,7 +47,7 @@ func runLintReport(root, base, path string) int {
 	return 1
 }
 
-func filterLintReport(root, base, path string) ([]lintIssue, error) {
+func filterLintReport(root, base, path string, cache *resultCache) ([]lintIssue, error) {
 	if path == "" {
 		return nil, errors.New("lint-report requires --lint-json (file path or - for stdin)")
 	}
@@ -66,7 +66,7 @@ func filterLintReport(root, base, path string) ([]lintIssue, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse lint report: %w", err)
 	}
-	added, err := addedEnumConstants(root, base)
+	added, err := addedEnumConstants(root, base, cache)
 	if err != nil {
 		return nil, err
 	}
@@ -85,7 +85,7 @@ func filterLintReport(root, base, path string) ([]lintIssue, error) {
 	return kept, nil
 }
 
-func addedEnumConstants(root, base string) (map[string]struct{}, error) {
+func addedEnumConstants(root, base string, cache *resultCache) (map[string]struct{}, error) {
 	changedFiles, err := collectChangedFiles(root, base)
 	if err != nil {
 		return nil, err
@@ -93,15 +93,15 @@ func addedEnumConstants(root, base string) (map[string]struct{}, error) {
 	if len(changedFiles) == 0 {
 		return map[string]struct{}{}, nil
 	}
-	idx, err := buildRepoIndex(root)
+	result, err := cachedFullAnalysis(root, base, changedFiles, false, cache)
 	if err != nil {
 		return nil, err
 	}
-	analysis, err := analyzeDiff(root, base, idx, changedFiles)
-	if err != nil {
-		return nil, err
+	added := make(map[string]struct{}, len(result.AddedEnumConsts))
+	for _, name := range result.AddedEnumConsts {
+		added[name] = struct{}{}
 	}
-	return analysis.addedEnumConsts, nil
+	return added, nil
 }
 
 // keepDownstreamIssue 判断下游问题是否由本次改动引起：typecheck 表示编译失败；exhaustive 的缺失列表含新增常量时才算。

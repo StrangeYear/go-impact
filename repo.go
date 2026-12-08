@@ -413,16 +413,21 @@ func buildRepoIndex(root string) (*repoIndex, error) {
 		return nil, err
 	}
 	idx := newRepoIndex(absRoot, modulePath, testIgnore)
+	timing.mark("discover files")
 	parsed, err := parseFilesParallel(idx.fset, tasks)
 	if err != nil {
 		return nil, err
 	}
 	initPackagesFromParsed(idx, parsed)
 	buildReverseImportGraph(idx)
+	timing.mark("parse files")
 
 	meta := loadPackageMetadata(idx)
+	timing.mark("load package metadata")
 	typeCheckAllInternalPackages(idx, meta)
+	timing.mark("type-check packages")
 	buildRepoSymbolGraph(idx)
+	timing.mark("build symbol graph")
 	return idx, nil
 }
 

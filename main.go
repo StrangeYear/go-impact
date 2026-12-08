@@ -28,13 +28,20 @@ func main() {
 	lintJSON := flag.String("lint-json", "", "golangci-lint JSON report to filter in lint-report mode")
 	includeNonTest := flag.Bool("include-non-test", false, "include affected packages without *_test.go in test mode")
 	verbose := flag.Bool("verbose", false, "print impact selection diagnostics to stderr")
+	timingFlag := flag.Bool("timing", false, "print per-phase analysis durations to stderr")
+	cacheDir := flag.String("cache-dir", "", "directory for cached analysis results (default: <user cache dir>/go-impact)")
+	noCache := flag.Bool("no-cache", false, "always run a fresh analysis and do not read or write the result cache")
 	flag.Parse()
+	if *timingFlag {
+		timing.enable()
+	}
+	cache := newResultCache(*cacheDir, *noCache)
 
 	if runMode(*mode) == modeLintReport {
-		os.Exit(runLintReport(*root, *base, *lintJSON))
+		os.Exit(runLintReport(*root, *base, *lintJSON, cache))
 	}
 
-	items, err := runImpact(*root, *base, runMode(*mode), *includeNonTest, *verbose)
+	items, err := runImpactWithCache(*root, *base, runMode(*mode), *includeNonTest, *verbose, cache)
 	if err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "impact: %v\n", err)
 		os.Exit(1)
@@ -48,6 +55,10 @@ func main() {
 }
 
 func runImpact(root, base string, mode runMode, includeNonTest, verbose bool) ([]string, error) {
+	return runImpactWithCache(root, base, mode, includeNonTest, verbose, nil)
+}
+
+func runImpactWithCache(root, base string, mode runMode, includeNonTest, verbose bool, cache *resultCache) ([]string, error) {
 	switch mode {
 	case modeTest, modeLint, modeLintDownstream, modeLintConventions, modeFmt, modeChangedPkgs:
 	case modeLintReport:
@@ -87,28 +98,74 @@ func runImpact(root, base string, mode runMode, includeNonTest, verbose bool) ([
 		return changedConventionDirs(light, changedFiles), nil
 	}
 
-	idx, err := buildRepoIndex(root)
+	result, err := cachedFullAnalysis(root, base, changedFiles, verbose, cache)
 	if err != nil {
 		return nil, err
 	}
-
-	analysis, err := analyzeDiff(root, base, idx, changedFiles)
-	if err != nil {
-		return nil, err
-	}
-	result := propagateImpact(idx, analysis, verbose)
 
 	switch mode {
 	case modeLintDownstream:
-		return result.downstreamLintPackages(idx), nil
+		return result.Downstream, nil
 	case modeChangedPkgs:
-		return result.allAffectedPackages(idx), nil
+		return result.Affected, nil
 	case modeTest:
-		return result.testPackages(idx, includeNonTest), nil
+		if includeNonTest {
+			return result.TestAll, nil
+		}
+		return result.Test, nil
 	case modeLint, modeLintConventions, modeFmt, modeLintReport:
 		return nil, nil
 	}
 	return nil, nil
+}
+
+// cachedFullAnalysis 优先复用相同输入下已缓存的完整分析结果；--verbose 需要实时打印传播诊断，因此总是重新分析。
+func cachedFullAnalysis(root, base string, changedFiles []string, verbose bool, cache *resultCache) (*analysisResult, error) {
+	var key string
+	if cache != nil {
+		var keyErr error
+		key, keyErr = analysisCacheKey(root, base, changedFiles)
+		if keyErr != nil {
+			return nil, keyErr
+		}
+		timing.mark("compute cache key")
+		if !verbose {
+			if cached, ok := cache.load(key); ok {
+				timing.mark("cache hit")
+				return cached, nil
+			}
+		}
+	}
+	result, err := runFullAnalysis(root, base, changedFiles, verbose)
+	if err != nil {
+		return nil, err
+	}
+	if cache != nil {
+		cache.store(key, result)
+	}
+	return result, nil
+}
+
+// runFullAnalysis 执行一次完整类型化分析，并一次性算出所有依赖完整分析的模式结果。
+func runFullAnalysis(root, base string, changedFiles []string, verbose bool) (*analysisResult, error) {
+	idx, err := buildRepoIndex(root)
+	if err != nil {
+		return nil, err
+	}
+	analysis, err := analyzeDiff(root, base, idx, changedFiles)
+	if err != nil {
+		return nil, err
+	}
+	timing.mark("analyze diff")
+	prop := propagateImpact(idx, analysis, verbose)
+	timing.mark("propagate impact")
+	return &analysisResult{
+		Test:            prop.testPackages(idx, false),
+		TestAll:         prop.testPackages(idx, true),
+		Downstream:      prop.downstreamLintPackages(idx),
+		Affected:        prop.allAffectedPackages(idx),
+		AddedEnumConsts: sortedKeys(analysis.addedEnumConsts),
+	}, nil
 }
 
 func fallbackNonGit(root string, mode runMode) ([]string, error) {

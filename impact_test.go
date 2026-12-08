@@ -6065,6 +6065,7 @@ func (s *Svc) Send(b []byte) (int, error) { return s.W.Write(b) }
 		assertEqualSlice(t, nil, got)
 	})
 }
+
 // sync.OnceValue 等包装器只在首次调用时执行被包装函数：修改被包装函数不应被当作包初始化副作用，
 // 进而把仅通过类型别名导入该包的下游全部选中；真正调用到被包装函数的包仍须命中。
 func TestSyncOnceWrappedVarIsNotInitSideEffect(t *testing.T) {
@@ -6126,3 +6127,70 @@ func Lookup() Price {
 	assertEqualSlice(t, []string{"./uselookup", "./useplainvar", "./usesnapshot"}, got)
 }
 
+// 结果缓存：相同输入命中缓存（用篡改缓存内容的哨兵证明确实读取了缓存），任一源文件变化都会换键重新分析；
+// lint-report 复用同一份缓存里的新增枚举常量。
+func TestResultCacheReuseAndInvalidation(t *testing.T) {
+	repo := initTestGitRepo(t, map[string]string{
+		"go.mod":              "module example.com/app\n\ngo 1.27\n",
+		"enums/enums.go":      "package enums\n\ntype Kind string\n\nconst KindA Kind = \"a\"\n",
+		"use/use.go":          "package use\n\nimport \"example.com/app/enums\"\n\nfunc Is(k enums.Kind) bool { return k == enums.KindA }\n",
+		"use/use_test.go":     "package use\n\nimport \"testing\"\n\nfunc TestIs(t *testing.T) { _ = Is(\"a\") }\n",
+		"other/other.go":      "package other\n\nfunc Two() int { return 2 }\n",
+		"other/other_test.go": "package other\n\nimport \"testing\"\n\nfunc TestTwo(t *testing.T) { _ = Two() }\n",
+	})
+	cache := newResultCache(t.TempDir(), false)
+
+	writeRepoFile(t, repo, "enums/enums.go", "package enums\n\ntype Kind string\n\nconst (\n\tKindA Kind = \"a\"\n\tKindB Kind = \"b\"\n)\n")
+	first, err := runImpactWithCache(repo, "HEAD", modeTest, false, false, cache)
+	if err != nil {
+		t.Fatalf("first run failed: %v", err)
+	}
+	assertEqualSlice(t, []string{"./use"}, first)
+
+	changed, err := collectChangedFiles(repo, "HEAD")
+	if err != nil {
+		t.Fatalf("collect changed files: %v", err)
+	}
+	key, err := analysisCacheKey(repo, "HEAD", changed)
+	if err != nil {
+		t.Fatalf("cache key: %v", err)
+	}
+	cached, ok := cache.load(key)
+	if !ok {
+		t.Fatal("expected analysis result to be cached")
+	}
+	assertEqualSlice(t, []string{"KindB"}, cached.AddedEnumConsts)
+
+	// 篡改缓存内容作为哨兵：命中时各模式必须直接返回缓存结果。
+	cache.store(key, &analysisResult{Test: []string{"./sentinel"}, Downstream: []string{"./sentinel-downstream"}, AddedEnumConsts: []string{"Sentinel"}})
+	again, err := runImpactWithCache(repo, "HEAD", modeTest, false, false, cache)
+	if err != nil {
+		t.Fatalf("cached run failed: %v", err)
+	}
+	assertEqualSlice(t, []string{"./sentinel"}, again)
+	downstream, err := runImpactWithCache(repo, "HEAD", modeLintDownstream, false, false, cache)
+	if err != nil {
+		t.Fatalf("cached downstream failed: %v", err)
+	}
+	assertEqualSlice(t, []string{"./sentinel-downstream"}, downstream)
+	added, err := addedEnumConstants(repo, "HEAD", cache)
+	if err != nil {
+		t.Fatalf("cached added enum constants failed: %v", err)
+	}
+	if _, found := added["Sentinel"]; !found || len(added) != 1 {
+		t.Fatalf("lint-report must reuse cached enum constants, got %v", added)
+	}
+
+	// 修改未改动过的其他包也会改变指纹，必须重新分析而不是返回哨兵。
+	writeRepoFile(t, repo, "other/other.go", "package other\n\nfunc Two() int { return 3 }\n")
+	fresh, err := runImpactWithCache(repo, "HEAD", modeTest, false, false, cache)
+	if err != nil {
+		t.Fatalf("fresh run failed: %v", err)
+	}
+	assertEqualSlice(t, []string{"./other", "./use"}, fresh)
+
+	// --no-cache 等价于 nil 缓存。
+	if newResultCache("", true) != nil {
+		t.Fatal("disabled cache must be nil")
+	}
+}
