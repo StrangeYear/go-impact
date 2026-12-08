@@ -372,11 +372,12 @@ func (p *propagator) methodSetMatchesOrigin(t types.Type, sym symID) bool {
 	if pi := p.idx.packages[sym.pkgPath]; pi != nil {
 		pkg = pi.primaryTpkg
 	}
-	sel := types.NewMethodSet(t).Lookup(pkg, sym.name)
+	mset := cachedMethodSet(t)
+	sel := mset.Lookup(pkg, sym.name)
 	if sel == nil && pkg != nil {
 		// 处理非主 build-tag 变体或导出方法查找。
 		for _, u := range p.idx.packages[sym.pkgPath].prodUnits {
-			if sel = types.NewMethodSet(t).Lookup(u.tpkg, sym.name); sel != nil {
+			if sel = mset.Lookup(u.tpkg, sym.name); sel != nil {
 				break
 			}
 		}
@@ -814,7 +815,7 @@ func (p *propagator) namedIfaceHasMethod(ref typeRef, methName string) bool {
 
 func (p *propagator) typeImplementsNamedIface(t types.Type, ref typeRef, methName string) bool {
 	for _, iface := range p.idx.namedInterfaces[ref] {
-		if typeImplementsInterface(t, iface, methName, typeContainsTypeParam(iface, nil)) {
+		if typeImplementsInterface(t, iface, methName, typeHasTypeParam(iface)) {
 			return true
 		}
 	}
@@ -835,33 +836,25 @@ func typeImplementsInterface(t types.Type, iface *types.Interface, methName stri
 	if !hasMeth {
 		return false
 	}
-	if types.Implements(t, iface) {
-		return true
+	typeHasTP := typeHasTypeParam(t)
+	// 不含类型参数的类型若方法集里没有同名方法，types.Implements 与规范签名比对都不可能成立，直接排除。
+	if !typeHasTP && !typeHasMethodNamed(t, methName) {
+		return false
+	}
+	key := implementsKey{t: t, iface: iface, ifaceHasTP: ifaceHasTP}
+	if v, ok := cachedImplements(key); ok {
+		return v
 	}
 	// build-tag 替代变体可能生成不同 *types.Package 实例，或双方含未实例化泛型类型参数：回退到规范签名精确比对。
-	return canonicalImplements(t, iface, ifaceHasTP || typeContainsTypeParam(t, nil))
+	v := types.Implements(t, iface) || canonicalImplements(t, iface, ifaceHasTP || typeHasTP)
+	storeImplements(key, v)
+	return v
 }
 
 func canonicalImplements(t types.Type, iface *types.Interface, wildcard bool) bool {
-	mset := types.NewMethodSet(t)
-	if mset.Len() == 0 {
+	have := canonicalMethodSigs(t, wildcard)
+	if len(have) == 0 {
 		return false
-	}
-	have := make(map[string]string, mset.Len())
-	for i := range mset.Len() {
-		fn, ok := mset.At(i).Obj().(*types.Func)
-		if !ok {
-			continue
-		}
-		sig, sigOK := fn.Type().(*types.Signature)
-		if !sigOK {
-			continue
-		}
-		key := fn.Name()
-		if !fn.Exported() && fn.Pkg() != nil {
-			key = fn.Pkg().Path() + "." + fn.Name()
-		}
-		have[key] = canonicalSigString(sig, wildcard)
 	}
 	for i := range iface.NumMethods() {
 		m := iface.Method(i)
